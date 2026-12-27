@@ -61,6 +61,8 @@
     <string name="TabTitleTypeMix">图标与标题</string>
     <string name="ConfirmAVMessage">发送视频/语音留言前确认</string>
     <string name="AskBeforeCalling">呼叫前确认</string>
+    <string name="SystemCalls">在系统中显示通话</string>
+    <string name="SystemCallsAbout">让手表、车载屏幕和蓝牙设备显示一对一通话，并可直接接听或挂断。如果通话声音异常，请关闭此选项。</string>
     <string name="DisableNumberRounding">禁用数字舍入</string>
     <string name="Categories">类别</string>
     <string name="OfficialChannel">官方频道</string>

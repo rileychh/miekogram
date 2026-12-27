@@ -22,6 +22,7 @@ import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
+import android.telecom.DisconnectCause;
 import android.text.SpannableString;
 import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
@@ -423,6 +424,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
             final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
             nm.notify(VoIPService.ID_INCOMING_CALL_PRENOTIFICATION, makeNotification(context, account, user_id, call.id, video));
             startRinging(context, account, user_id);
+            SystemCall.registerIncoming(MessagesController.getInstance(account).getUser(user_id), call.id);
         });
     }
 
@@ -532,6 +534,33 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
         dismiss(context, true);
     }
 
+    static boolean isPending(long callId) {
+        return pendingVoIP != null && pendingCall != null && pendingCall.id == callId;
+    }
+
+    /** Answers a call picked up on a watch, in a car or on a headset, the same way the notification's button does. */
+    static void answerFromSystem(Context context, long callId) {
+        if (!isPending(callId)) {
+            return;
+        }
+        try {
+            // the call needs the microphone, which Android grants only to a service started from a visible app
+            context.startActivity(new Intent(context, LaunchActivity.class)
+                .setAction("voip_answer")
+                .putExtra(LaunchActivity.EXTRA_VOIP_ANSWER_TOKEN, LaunchActivity.VOIP_ANSWER_TOKEN)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private static void endSystemCall(int cause) {
+        final SystemCall systemCall = pendingCall == null ? null : SystemCall.getIncoming(pendingCall.id);
+        if (systemCall != null) {
+            systemCall.end(new DisconnectCause(cause));
+        }
+    }
+
     public static void decline(Context context, int reason) {
         FileLog.d("VoIPPreNotification.decline("+reason+")");
         if (pendingVoIP == null || pendingCall == null) {
@@ -561,6 +590,7 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
                 break;
         }
         FileLog.e("discardCall " + req.reason);
+        endSystemCall(DisconnectCause.REJECTED);
         ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
             if (error != null) {
                 if (BuildVars.LOGS_ENABLED) {
@@ -581,6 +611,9 @@ public class VoIPPreNotificationService { // } extends Service implements AudioM
 
     public static void dismiss(Context context, boolean answered) {
         FileLog.d("VoIPPreNotification.dismiss()");
+        if (!answered) {
+            endSystemCall(DisconnectCause.MISSED);
+        }
         pendingVoIP = null;
         pendingCall = null;
         if (currentState != null) {

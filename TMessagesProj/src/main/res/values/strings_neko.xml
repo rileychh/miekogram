@@ -65,6 +65,8 @@
     <string name="TabTitleTypeMix">Icons with titles</string>
     <string name="ConfirmAVMessage">Confirm sending video/voice message</string>
     <string name="AskBeforeCalling">Ask before calling</string>
+    <string name="SystemCalls">Show calls in system</string>
+    <string name="SystemCallsAbout">Shows one-on-one calls on watches, car displays and Bluetooth devices, and lets you answer or end them there. Turn this off if you have audio problems during calls.</string>
     <string name="DisableNumberRounding">Disable number rounding</string>
     <string name="Categories">Categories</string>
     <string name="OfficialChannel">Official channel</string>

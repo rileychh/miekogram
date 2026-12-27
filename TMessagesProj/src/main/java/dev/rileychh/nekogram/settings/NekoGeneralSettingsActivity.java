@@ -10,6 +10,7 @@ import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.voip.SystemCall;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Components.ItemOptions;
@@ -51,6 +52,7 @@ public class NekoGeneralSettingsActivity extends BaseNekoSettingsActivity {
 
     private final int disabledInstantCameraRow = rowId++;
     private final int askBeforeCallRow = rowId++;
+    private final int systemCallsRow = rowId++;
     private final int openArchiveOnPullRow = rowId++;
     private final int savedMessagesInShareRow = rowId++;
 
@@ -192,6 +194,9 @@ public class NekoGeneralSettingsActivity extends BaseNekoSettingsActivity {
         items.add(UItem.asHeader(LocaleController.getString(R.string.General)));
         items.add(UItem.asCheck(disabledInstantCameraRow, LocaleController.getString(R.string.DisableInstantCamera)).slug("disabledInstantCamera").setChecked(NekoConfig.disableInstantCamera));
         items.add(UItem.asCheck(askBeforeCallRow, LocaleController.getString(R.string.AskBeforeCalling)).slug("askBeforeCall").setChecked(NekoConfig.askBeforeCall));
+        if (SystemCall.isSupported()) {
+            items.add(UItem.asCheck(systemCallsRow, LocaleController.getString(R.string.SystemCalls), LocaleController.getString(R.string.SystemCallsAbout)).slug("systemCalls").setChecked(NekoConfig.systemCalls));
+        }
         items.add(UItem.asCheck(openArchiveOnPullRow, LocaleController.getString(R.string.OpenArchiveOnPull)).slug("openArchiveOnPull").setChecked(NekoConfig.openArchiveOnPull));
         items.add(TextSettingsCellFactory.of(savedMessagesInShareRow, LocaleController.getString(R.string.SavedMessagesInShare), switch (NekoConfig.savedMessagesInShare) {
             case NekoConfig.SAVED_SHARE_HIDDEN -> LocaleController.getString(R.string.SavedMessagesInShareHidden);
@@ -261,6 +266,14 @@ public class NekoGeneralSettingsActivity extends BaseNekoSettingsActivity {
             NekoConfig.toggleAskBeforeCall();
             if (view instanceof TextCheckCell) {
                 ((TextCheckCell) view).setChecked(NekoConfig.askBeforeCall);
+            }
+        } else if (id == systemCallsRow) {
+            NekoConfig.toggleSystemCalls();
+            if (!NekoConfig.systemCalls) {
+                SystemCall.unregisterAccount();
+            }
+            if (view instanceof TextCheckCell) {
+                ((TextCheckCell) view).setChecked(NekoConfig.systemCalls);
             }
         } else if (id == savedMessagesInShareRow) {
             ArrayList<String> arrayList = new ArrayList<>();

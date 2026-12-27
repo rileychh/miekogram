@@ -149,6 +149,7 @@ public class NekoConfig {
     public static boolean silenceNonContacts = false;
     public static boolean groupNotifications = true;
     public static boolean strokeOnViews = true;
+    public static boolean systemCalls = true;
     public static boolean tryToOpenAllLinksInIV = false;
     public static boolean unmuteVideosWithVolumeButtons = true;
     public static boolean useSystemEmoji = false;
@@ -259,6 +260,7 @@ public class NekoConfig {
             silenceNonContacts = preferences.getBoolean("silenceNonContacts", false);
             groupNotifications = preferences.getBoolean("groupNotifications", true);
             strokeOnViews = preferences.getBoolean("strokeOnViews", true);
+            systemCalls = preferences.getBoolean("systemCalls", true);
             tryToOpenAllLinksInIV = preferences.getBoolean("tryToOpenAllLinksInIV", false);
             unmuteVideosWithVolumeButtons = preferences.getBoolean("unmuteVideosWithVolumeButtons", true);
             useSystemEmoji = preferences.getBoolean("useSystemEmoji", false);
@@ -501,6 +503,9 @@ public class NekoConfig {
         }
         if (preferences.contains("strokeOnViews")) {
             object.addProperty("strokeOnViews", preferences.getBoolean("strokeOnViews", true));
+        }
+        if (preferences.contains("systemCalls")) {
+            object.addProperty("systemCalls", preferences.getBoolean("systemCalls", true));
         }
         if (preferences.contains("tryToOpenAllLinksInIV")) {
             object.addProperty("tryToOpenAllLinksInIV", preferences.getBoolean("tryToOpenAllLinksInIV", false));
@@ -771,6 +776,9 @@ public class NekoConfig {
         if (object.has("strokeOnViews")) {
             editor.putBoolean("strokeOnViews", object.get("strokeOnViews").getAsBoolean());
         }
+        if (object.has("systemCalls")) {
+            editor.putBoolean("systemCalls", object.get("systemCalls").getAsBoolean());
+        }
         if (object.has("tryToOpenAllLinksInIV")) {
             editor.putBoolean("tryToOpenAllLinksInIV", object.get("tryToOpenAllLinksInIV").getAsBoolean());
         }
@@ -965,6 +973,11 @@ public class NekoConfig {
     public static void toggleFormatTimeWithSeconds() {
         formatTimeWithSeconds = !formatTimeWithSeconds;
         preferences.edit().putBoolean("formatTimeWithSeconds", formatTimeWithSeconds).apply();
+    }
+
+    public static void toggleSystemCalls() {
+        systemCalls = !systemCalls;
+        preferences.edit().putBoolean("systemCalls", systemCalls).apply();
     }
 
     public static void toggleGroupNotifications() {

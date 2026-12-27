@@ -89,7 +89,6 @@ import org.telegram.messenger.voip.Instance;
 import org.telegram.messenger.voip.VideoCapturerDevice;
 import org.telegram.messenger.voip.VoIPService;
 import org.telegram.messenger.voip.VoIPServiceState;
-import org.telegram.messenger.voip.VoipAudioManager;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -2752,7 +2751,7 @@ public class VoIPFragment implements
         final int icon;
         if (service.isBluetoothOn()) {
             icon = R.drawable.calls_bluetooth;
-        } else if (VoipAudioManager.get().isSpeakerphoneOn()) {
+        } else if (service.isSpeakerRouteOn()) {
             icon = R.drawable.calls_speaker;
         } else {
             if (service.isHeadsetPlugged()) {
@@ -2772,11 +2771,10 @@ public class VoIPFragment implements
 
     private void setSpeakerPhoneAction(VoIpSwitchLayout bottomButton, VoIPService service, boolean animated) {
         final int selectedSpeaker;
-        VoipAudioManager vam = VoipAudioManager.get();
         if (service.isBluetoothOn()) {
             selectedSpeaker = 2;
             bottomButton.setType(VoIpSwitchLayout.Type.BLUETOOTH, false);
-        } else if (vam.isSpeakerphoneOn()) {
+        } else if (service.isSpeakerRouteOn()) {
             selectedSpeaker = 0;
             bottomButton.setType(VoIpSwitchLayout.Type.SPEAKER, true);
         } else {

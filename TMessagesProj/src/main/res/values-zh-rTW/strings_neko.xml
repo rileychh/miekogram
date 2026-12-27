@@ -61,6 +61,8 @@
     <string name="TabTitleTypeMix">圖示與標題</string>
     <string name="ConfirmAVMessage">傳送影片/語音留言前確認</string>
     <string name="AskBeforeCalling">撥出通話前確認</string>
+    <string name="SystemCalls">在系統中顯示通話</string>
+    <string name="SystemCallsAbout">讓手錶、車用螢幕和藍牙裝置顯示一對一通話，並可直接接聽或掛斷。如果通話聲音異常，請關閉此選項。</string>
     <string name="DisableNumberRounding">關閉數字捨入</string>
     <string name="Categories">類別</string>
     <string name="OfficialChannel">官方頻道</string>

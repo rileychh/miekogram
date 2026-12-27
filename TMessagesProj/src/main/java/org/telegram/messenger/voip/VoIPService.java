@@ -79,10 +79,7 @@ import android.os.SystemClock;
 import android.os.Vibrator;
 import android.provider.Settings;
 import android.telecom.CallAudioState;
-import android.telecom.Connection;
 import android.telecom.DisconnectCause;
-import android.telecom.PhoneAccount;
-import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.telephony.TelephonyManager;
 import android.text.SpannableString;
@@ -216,8 +213,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	public static final int AUDIO_ROUTE_EARPIECE = 0;
 	public static final int AUDIO_ROUTE_SPEAKER = 1;
 	public static final int AUDIO_ROUTE_BLUETOOTH = 2;
-
-	public static final boolean USE_CONNECTION_SERVICE = isDeviceCompatibleWithConnectionServiceAPI();
 
 	private int currentAccount = -1;
 	private static final int PROXIMITY_SCREEN_OFF_WAKE_LOCK = 32;
@@ -360,12 +355,14 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	private boolean audioConfigured;
 	private int audioRouteToSet = AUDIO_ROUTE_BLUETOOTH;
 	private boolean speakerphoneStateToSet;
-	private CallConnection systemCallConnection;
+	private SystemCall systemCall;
+	private boolean systemAudioConfigured;
+	private boolean systemSpeakerPending;
+	private boolean systemMicMuted;
 	private int callDiscardReason;
 	private boolean bluetoothScoActive;
 	private boolean bluetoothScoConnecting;
 	private boolean needSwitchToBluetoothAfterScoActivates;
-	private boolean didDeleteConnectionServiceContact;
 	private Runnable connectingSoundRunnable;
 
 	public String currentBluetoothDeviceName;
@@ -417,7 +414,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				am.removeOnCommunicationDeviceChangedListener(communicationDeviceListener);
 				communicationDeviceListener = null;
 			}
-			if (!USE_CONNECTION_SERVICE && sharedInstance == null) {
+			if (!usesSystemCall() && sharedInstance == null) {
 				if (isBtHeadsetConnected) {
 					vam.stopBluetooth();
 					vam.setBluetoothOn(false);
@@ -485,7 +482,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				if (isHeadsetPlugged && proximityWakelock != null && proximityWakelock.isHeld()) {
 					proximityWakelock.release();
 				}
-				if (isHeadsetPlugged) {
+				if (usesSystemCall()) {
+					// Telecom follows the headset by itself
+				} else if (isHeadsetPlugged) {
 					VoipAudioManager vam = VoipAudioManager.get();
 					if (vam.isSpeakerphoneOn()) {
 						previousAudioOutput = 0;
@@ -511,6 +510,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				}
 				updateBluetoothHeadsetState(intent.getIntExtra(BluetoothProfile.EXTRA_STATE, BluetoothProfile.STATE_DISCONNECTED) == BluetoothProfile.STATE_CONNECTED);
 			} else if (AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED.equals(intent.getAction())) {
+				if (usesSystemCall()) {
+					return;
+				}
 				int state = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, AudioManager.SCO_AUDIO_STATE_DISCONNECTED);
 				if (BuildVars.LOGS_ENABLED) {
 					FileLog.e("Bluetooth SCO state updated: " + state);
@@ -537,7 +539,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				}
 			} else if (TelephonyManager.ACTION_PHONE_STATE_CHANGED.equals(intent.getAction())) {
 				String state = intent.getStringExtra(TelephonyManager.EXTRA_STATE);
-				if (TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)) {
+				if (TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state) && !isOwnSystemCallState()) {
 					hangUp();
 				}
 			} else if (AudioManager.RINGER_MODE_CHANGED_ACTION.equals(intent.getAction())) {
@@ -602,6 +604,15 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			convertingVoip.setMuteMicrophone(mute);
 		} else if (tgVoip[CAPTURE_DEVICE_CAMERA] != null) {
 			tgVoip[CAPTURE_DEVICE_CAMERA].setMuteMicrophone(mute);
+		}
+		if (!mute && systemMicMuted) {
+			// muted from a watch or a car: that mutes the device's microphone, which only the system can undo
+			systemMicMuted = false;
+			try {
+				((AudioManager) getSystemService(AUDIO_SERVICE)).setMicrophoneMute(false);
+			} catch (Throwable e) {
+				FileLog.e(e);
+			}
 		}
 		for (StateListener l : stateListeners) {
 			l.onAudioSettingsChanged();
@@ -962,22 +973,12 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		} else if (isOutgoing) {
 			if (user != null) {
 				dispatchStateChanged(STATE_REQUESTING);
-				if (USE_CONNECTION_SERVICE) {
-					TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
-					Bundle extras = new Bundle();
-					Bundle myExtras = new Bundle();
-					extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, addAccountToTelecomManager());
-					myExtras.putInt("call_type", 1);
-					extras.putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, myExtras);
-					ContactsController.getInstance(currentAccount).createOrUpdateConnectionServiceContact(user.id, user.first_name, user.last_name);
-					tm.placeCall(Uri.fromParts("tel", "+99084" + user.id, null), extras);
-				} else {
-					delayedStartOutgoingCall = () -> {
-						delayedStartOutgoingCall = null;
-						startOutgoingCall();
-					};
-					AndroidUtilities.runOnUIThread(delayedStartOutgoingCall, 2000);
-				}
+				systemCall = SystemCall.registerOutgoing(user);
+				delayedStartOutgoingCall = () -> {
+					delayedStartOutgoingCall = null;
+					startOutgoingCall();
+				};
+				AndroidUtilities.runOnUIThread(delayedStartOutgoingCall, 2000);
 			} else {
 				micMute = true;
 				startGroupCall(0, null, false);
@@ -1002,14 +1003,12 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			if (videoCall && !isBtHeadsetConnected && !isHeadsetPlugged) {
 				setAudioOutput(0);
 			}
+			systemCall = privateCall != null ? SystemCall.getIncoming(privateCall.id) : null;
 			callIShouldHavePutIntoIntent = null;
 			FileLog.e("(3) set VoIPService.callIShouldHavePutIntoIntent = null");
 			if (instantAccept) {
 				instantAccept = false;
 				acceptIncomingCall();
-			} else if (USE_CONNECTION_SERVICE) {
-				acknowledgeCall(false);
-				showNotification();
 			} else {
 				acknowledgeCall(true);
 			}
@@ -1120,9 +1119,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	private void startOutgoingCall() {
-		if (USE_CONNECTION_SERVICE && systemCallConnection != null) {
-			systemCallConnection.setDialing();
-		}
 		configureDeviceForCall();
 		showNotification();
 		startConnectingSound();
@@ -1280,12 +1276,8 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				}
 				stopSelf();
 			} else {
-				if (USE_CONNECTION_SERVICE) {
-					ContactsController.getInstance(currentAccount).createOrUpdateConnectionServiceContact(user.id, user.first_name, user.last_name);
-					TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
-					Bundle extras = new Bundle();
-					extras.putInt("call_type", 1);
-					tm.addNewIncomingCall(addAccountToTelecomManager(), extras);
+				if (systemCall == null) {
+					systemCall = SystemCall.registerIncoming(user, privateCall.id);
 				}
 				if (startRinging) {
 					startRinging();
@@ -2073,7 +2065,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				playingSound = true;
 				Utilities.globalQueue.postRunnable(() -> soundPool.play(spBusyId, 1, 1, 0, -1, 1));
 				AndroidUtilities.runOnUIThread(afterSoundRunnable, 1500);
-				endConnectionServiceCall(1500);
+				endSystemCall(1500);
 				stopSelf();
 			} else {
 				callEnded();
@@ -3906,11 +3898,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	public boolean hasEarpiece() {
-		if (USE_CONNECTION_SERVICE) {
-			if (systemCallConnection != null && systemCallConnection.getCallAudioState() != null) {
-				int routeMask = systemCallConnection.getCallAudioState().getSupportedRouteMask();
-				return (routeMask & (CallAudioState.ROUTE_EARPIECE | CallAudioState.ROUTE_WIRED_HEADSET)) != 0;
-			}
+		final CallAudioState systemAudioState = getSystemAudioState();
+		if (systemAudioState != null) {
+			return (systemAudioState.getSupportedRouteMask() & (CallAudioState.ROUTE_EARPIECE | CallAudioState.ROUTE_WIRED_HEADSET)) != 0;
 		}
 		if (((TelephonyManager) getSystemService(TELEPHONY_SERVICE)).getPhoneType() != TelephonyManager.PHONE_TYPE_NONE) {
 			return true;
@@ -4108,13 +4098,14 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			builder.show();
 			return;
 		}
-		if (USE_CONNECTION_SERVICE && systemCallConnection != null && systemCallConnection.getCallAudioState() != null) {
+		if (getSystemAudioState() != null) {
+			final int route = getCurrentAudioRoute();
 			if (hasEarpiece()) {
-				systemCallConnection.setAudioRoute(systemCallConnection.getCallAudioState().getRoute() == CallAudioState.ROUTE_SPEAKER ? CallAudioState.ROUTE_WIRED_OR_EARPIECE : CallAudioState.ROUTE_SPEAKER);
+				setSystemAudioRoute(route == AUDIO_ROUTE_SPEAKER ? AUDIO_ROUTE_EARPIECE : AUDIO_ROUTE_SPEAKER);
 			} else {
-				systemCallConnection.setAudioRoute(systemCallConnection.getCallAudioState().getRoute() == CallAudioState.ROUTE_BLUETOOTH ? CallAudioState.ROUTE_WIRED_OR_EARPIECE : CallAudioState.ROUTE_BLUETOOTH);
+				setSystemAudioRoute(route == AUDIO_ROUTE_BLUETOOTH ? AUDIO_ROUTE_SPEAKER : AUDIO_ROUTE_BLUETOOTH);
 			}
-		} else if (audioConfigured && !USE_CONNECTION_SERVICE) {
+		} else if (audioConfigured && !usesSystemCall()) {
 			VoipAudioManager vam = VoipAudioManager.get();
 			if (hasEarpiece()) {
 				vam.setSpeakerphoneOn(!vam.isSpeakerphoneOn());
@@ -4141,19 +4132,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			FileLog.d("setAudioOutput " + which);
 		}
 		VoipAudioManager vam = VoipAudioManager.get();
-		if (USE_CONNECTION_SERVICE && systemCallConnection != null) {
-			switch (which) {
-				case 2:
-					systemCallConnection.setAudioRoute(CallAudioState.ROUTE_BLUETOOTH);
-					break;
-				case 1:
-					systemCallConnection.setAudioRoute(CallAudioState.ROUTE_WIRED_OR_EARPIECE);
-					break;
-				case 0:
-					systemCallConnection.setAudioRoute(CallAudioState.ROUTE_SPEAKER);
-					break;
-			}
-		} else if (audioConfigured && !USE_CONNECTION_SERVICE) {
+		if (getSystemAudioState() != null) {
+			setSystemAudioRoute(which == 2 ? AUDIO_ROUTE_BLUETOOTH : which == 1 ? AUDIO_ROUTE_EARPIECE : AUDIO_ROUTE_SPEAKER);
+		} else if (audioConfigured && !usesSystemCall()) {
 			switch (which) {
 				case 2:
 					if (!bluetoothScoActive) {
@@ -4215,10 +4196,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	public boolean isSpeakerphoneOn() {
-		if (USE_CONNECTION_SERVICE && systemCallConnection != null && systemCallConnection.getCallAudioState() != null) {
-			int route = systemCallConnection.getCallAudioState().getRoute();
-			return hasEarpiece() ? route == CallAudioState.ROUTE_SPEAKER : route == CallAudioState.ROUTE_BLUETOOTH;
-		} else if (audioConfigured && !USE_CONNECTION_SERVICE) {
+		if (getSystemAudioState() != null) {
+			return getCurrentAudioRoute() == (hasEarpiece() ? AUDIO_ROUTE_SPEAKER : AUDIO_ROUTE_BLUETOOTH);
+		} else if (audioConfigured && !usesSystemCall()) {
 			VoipAudioManager vam = VoipAudioManager.get();
 			return hasEarpiece() ? vam.isSpeakerphoneOn() : vam.isBluetoothOn();
 		}
@@ -4226,21 +4206,21 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	public int getCurrentAudioRoute() {
-		if (USE_CONNECTION_SERVICE) {
-			if (systemCallConnection != null && systemCallConnection.getCallAudioState() != null) {
-				switch (systemCallConnection.getCallAudioState().getRoute()) {
-					case CallAudioState.ROUTE_BLUETOOTH:
-						return AUDIO_ROUTE_BLUETOOTH;
-					case CallAudioState.ROUTE_EARPIECE:
-					case CallAudioState.ROUTE_WIRED_HEADSET:
-						return AUDIO_ROUTE_EARPIECE;
-					case CallAudioState.ROUTE_SPEAKER:
-						return AUDIO_ROUTE_SPEAKER;
-				}
+		final CallAudioState systemAudioState = getSystemAudioState();
+		if (systemAudioState != null) {
+			if (systemSpeakerPending) {
+				return AUDIO_ROUTE_SPEAKER;
 			}
-			return audioRouteToSet;
+			switch (systemAudioState.getRoute()) {
+				case CallAudioState.ROUTE_BLUETOOTH:
+					return AUDIO_ROUTE_BLUETOOTH;
+				case CallAudioState.ROUTE_SPEAKER:
+					return AUDIO_ROUTE_SPEAKER;
+				default:
+					return AUDIO_ROUTE_EARPIECE;
+			}
 		}
-		if (audioConfigured) {
+		if (audioConfigured && !usesSystemCall()) {
 			VoipAudioManager vam = VoipAudioManager.get();
 			if (vam.isBluetoothOn()) {
 				return AUDIO_ROUTE_BLUETOOTH;
@@ -4279,6 +4259,10 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	private void showNotification(String name, Bitmap photo) {
+		showNotification(name, photo, false);
+	}
+
+	private void showNotification(String name, Bitmap photo, boolean update) {
 		Intent intent = new Intent(this, LaunchActivity.class).setAction(groupCall != null ? "voip_chat" : "voip");
 		if (groupCall != null) {
 			intent.putExtra("currentAccount", currentAccount);
@@ -4304,12 +4288,24 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				builder.addAction(R.drawable.ic_call_end_white_24dp, LocaleController.getString(R.string.VoipConferenceLeave), PendingIntent.getBroadcast(this, 0, endIntent, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
 			} else if (groupCall != null) {
 				builder.addAction(R.drawable.ic_call_end_white_24dp, ChatObject.isChannelOrGiga(chat) ? LocaleController.getString(R.string.VoipChannelLeaveAlertTitle) : LocaleController.getString(R.string.VoipGroupLeaveAlertTitle), PendingIntent.getBroadcast(this, 0, endIntent, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+			} else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+				final Person.Builder person = new Person.Builder().setName(TextUtils.isEmpty(name) ? "___" : name);
+				if (photo != null) {
+					person.setIcon(Icon.createWithAdaptiveBitmap(photo));
+				}
+				builder.setStyle(Notification.CallStyle.forOngoingCall(person.build(), PendingIntent.getBroadcast(this, 0, endIntent, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)));
+				builder.setCategory(Notification.CATEGORY_CALL);
+				builder.setContentText(LocaleController.getString(R.string.VoipOutgoingCall));
 			} else {
 				builder.addAction(R.drawable.ic_call_end_white_24dp, LocaleController.getString(R.string.VoipEndCall), PendingIntent.getBroadcast(this, 0, endIntent, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
 			}
 			builder.setPriority(Notification.PRIORITY_MAX);
 		}
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+		if (groupCall == null && !isConference() && callStartTime != 0) {
+			builder.setWhen(System.currentTimeMillis() - getCallDuration());
+			builder.setShowWhen(true);
+			builder.setUsesChronometer(true);
+		} else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
 			builder.setShowWhen(false);
 		}
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -4326,7 +4322,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			builder.setLargeIcon(photo);
 		}
 		try {
-			if (foregroundStarted) {
+			if (foregroundStarted && !update) {
 				try {
 					stopForeground(true);
 				} catch (Exception e) {
@@ -4341,7 +4337,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			}
 		} catch (Exception e) {
 			if (photo != null && e instanceof IllegalArgumentException) {
-				showNotification(name, null);
+				showNotification(name, null, update);
 			}
 		}
 	}
@@ -4369,11 +4365,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				ringtonePlayer.setLooping(true);
 				final int ringStream = isHeadsetPlugged ? AudioManager.STREAM_VOICE_CALL : AudioManager.STREAM_RING;
 				ringtonePlayer.setAudioStreamType(ringStream);
-				if (!USE_CONNECTION_SERVICE) {
-					// with a headset too, or the music keeps playing over the ringtone
-					int focusResult = am.requestAudioFocus(this, ringStream, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
-					hasAudioFocus = focusResult == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-				}
+				// with a headset too, or the music keeps playing over the ringtone
+				int focusResult = am.requestAudioFocus(this, ringStream, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT);
+				hasAudioFocus = focusResult == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
 				try {
 					String notificationUri;
 					if (prefs.getBoolean("custom_" + chatID, false)) {
@@ -4512,7 +4506,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
 		if (!playingSound) {
 			VoipAudioManager vam = VoipAudioManager.get();
-			if (!USE_CONNECTION_SERVICE) {
+			if (!usesSystemCall()) {
 				if (isBtHeadsetConnected || bluetoothScoActive || bluetoothScoConnecting) {
 					vam.stopBluetooth();
 					vam.setBluetoothOn(false);
@@ -4562,13 +4556,8 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			am.abandonAudioFocus(this);
 		}
 
-		if (USE_CONNECTION_SERVICE) {
-			if (!didDeleteConnectionServiceContact) {
-				ContactsController.getInstance(currentAccount).deleteConnectionServiceContact();
-			}
-			if (systemCallConnection != null && !playingSound) {
-				systemCallConnection.destroy();
-			}
+		if (!playingSound) {
+			endSystemCall(0);
 		}
 
 		VoIPHelper.lastCallTime = SystemClock.elapsedRealtime();
@@ -4778,33 +4767,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		return LaunchActivity.class;
 	}
 
-	@TargetApi(Build.VERSION_CODES.O)
-	public CallConnection getConnectionAndStartCall() {
-		if (systemCallConnection == null) {
-			if (BuildVars.LOGS_ENABLED) {
-				FileLog.d("creating call connection");
-			}
-			systemCallConnection = new CallConnection();
-			systemCallConnection.setInitializing();
-			if (isOutgoing) {
-				delayedStartOutgoingCall = () -> {
-					delayedStartOutgoingCall = null;
-					startOutgoingCall();
-				};
-				AndroidUtilities.runOnUIThread(delayedStartOutgoingCall, 2000);
-			}
-			systemCallConnection.setAddress(Uri.fromParts("tel", "+99084" + user.id, null), TelecomManager.PRESENTATION_ALLOWED);
-			systemCallConnection.setCallerDisplayName(ContactsController.formatName(user.first_name, user.last_name), TelecomManager.PRESENTATION_ALLOWED);
-		}
-		return systemCallConnection;
-	}
-
 	private void startRinging() {
 		if (currentState == STATE_WAITING_INCOMING) {
 			return;
-		}
-		if (USE_CONNECTION_SERVICE && systemCallConnection != null) {
-			systemCallConnection.setRinging();
 		}
 		if (BuildVars.LOGS_ENABLED) {
 			FileLog.d("starting ringing for call " + privateCall.id);
@@ -4960,17 +4925,15 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 
 			IntentFilter filter = new IntentFilter();
 			filter.addAction(ConnectivityManager.CONNECTIVITY_ACTION);
-			if (!USE_CONNECTION_SERVICE) {
-				filter.addAction(ACTION_HEADSET_PLUG);
-				if (btAdapter != null) {
-					filter.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
-					filter.addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED);
-				}
-				filter.addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
-				filter.addAction(Intent.ACTION_SCREEN_ON);
-				filter.addAction(Intent.ACTION_SCREEN_OFF);
-				filter.addAction(AudioManager.RINGER_MODE_CHANGED_ACTION);
+			filter.addAction(ACTION_HEADSET_PLUG);
+			if (btAdapter != null) {
+				filter.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
+				filter.addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED);
 			}
+			filter.addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
+			filter.addAction(Intent.ACTION_SCREEN_ON);
+			filter.addAction(Intent.ACTION_SCREEN_OFF);
+			filter.addAction(AudioManager.RINGER_MODE_CHANGED_ACTION);
 			registerReceiver(receiver, filter);
 			fetchBluetoothDeviceName();
 
@@ -5053,7 +5016,7 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	private void checkUpdateBluetoothHeadset() {
-		if (!USE_CONNECTION_SERVICE && btAdapter != null && btAdapter.isEnabled()) {
+		if (btAdapter != null && btAdapter.isEnabled()) {
 			try {
 				MediaRouter mr = (MediaRouter) getSystemService(Context.MEDIA_ROUTER_SERVICE);
 				AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -5117,8 +5080,8 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		if (currentState == STATE_ESTABLISHED) {
 			destroyConverting();
 		}
-		if (USE_CONNECTION_SERVICE && state == STATE_ESTABLISHED /*&& !wasEstablished*/ && systemCallConnection != null) {
-			systemCallConnection.setActive();
+		if (state == STATE_ESTABLISHED && systemCall != null) {
+			systemCall.setActive();
 		}
 		for (int a = 0; a < stateListeners.size(); a++) {
 			StateListener l = stateListeners.get(a);
@@ -5163,7 +5126,23 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 
 		needPlayEndSound = true;
 		AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-		if (!USE_CONNECTION_SERVICE) {
+		if (systemCall != null && !systemCall.wasConnected()) {
+			// Telecom refused the call or was too slow: go on without it, the app routes the audio itself
+			systemCall.end(new DisconnectCause(DisconnectCause.ERROR));
+			systemCall = null;
+		}
+		if (usesSystemCall()) {
+			if (!isOutgoing || groupCall != null) {
+				systemCall.setActive();
+			}
+			if (!systemAudioConfigured) {
+				systemAudioConfigured = true;
+				if (speakerphoneStateToSet) {
+					systemSpeakerPending = true;
+					systemCall.setAudioRoute(CallAudioState.ROUTE_SPEAKER);
+				}
+			}
+		} else {
 			Utilities.globalQueue.postRunnable(() -> {
 				try {
 					if (hasRtmpStream()) {
@@ -5267,7 +5246,11 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		}
 		if (event.sensor.getType() == Sensor.TYPE_PROXIMITY) {
 			VoipAudioManager vam = VoipAudioManager.get();
-			if (audioRouteToSet != AUDIO_ROUTE_EARPIECE || isHeadsetPlugged || vam.isSpeakerphoneOn() || (isBluetoothHeadsetConnected() && vam.isBluetoothOn())) {
+			if (usesSystemCall()) {
+				if (isHeadsetPlugged || getCurrentAudioRoute() != AUDIO_ROUTE_EARPIECE) {
+					return;
+				}
+			} else if (audioRouteToSet != AUDIO_ROUTE_EARPIECE || isHeadsetPlugged || vam.isSpeakerphoneOn() || (isBluetoothHeadsetConnected() && vam.isBluetoothOn())) {
 				return;
 			}
 			boolean newIsNear = event.values[0] < Math.min(event.sensor.getMaximumRange(), 3);
@@ -5306,10 +5289,73 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	public boolean isBluetoothHeadsetConnected() {
-		if (USE_CONNECTION_SERVICE && systemCallConnection != null && systemCallConnection.getCallAudioState() != null) {
-			return (systemCallConnection.getCallAudioState().getSupportedRouteMask() & CallAudioState.ROUTE_BLUETOOTH) != 0;
+		final CallAudioState systemAudioState = getSystemAudioState();
+		if (systemAudioState != null) {
+			return (systemAudioState.getSupportedRouteMask() & CallAudioState.ROUTE_BLUETOOTH) != 0;
 		}
 		return isBtHeadsetConnected;
+	}
+
+	/** Whether Telecom has this call. It then owns the audio focus, mode and route, and the app only asks for a route. */
+	private boolean usesSystemCall() {
+		return systemCall != null && systemCall.wasConnected();
+	}
+
+	boolean ownsSystemCall(SystemCall call) {
+		return systemCall == call;
+	}
+
+	/** Telecom's audio state, or null while the app keeps the route itself (also before the call's audio starts). */
+	private CallAudioState getSystemAudioState() {
+		return systemAudioConfigured && systemCall != null ? systemCall.getAudioState() : null;
+	}
+
+	private void setSystemAudioRoute(int route) {
+		systemSpeakerPending = false;
+		if (route == AUDIO_ROUTE_BLUETOOTH) {
+			systemCall.setAudioRoute(CallAudioState.ROUTE_BLUETOOTH);
+		} else if (route == AUDIO_ROUTE_SPEAKER) {
+			systemCall.setAudioRoute(CallAudioState.ROUTE_SPEAKER);
+		} else {
+			systemCall.setAudioRoute(CallAudioState.ROUTE_WIRED_OR_EARPIECE);
+		}
+	}
+
+	void onSystemAudioStateChanged(CallAudioState state) {
+		if (systemAudioConfigured && systemSpeakerPending) {
+			if (state.getRoute() == CallAudioState.ROUTE_SPEAKER) {
+				systemSpeakerPending = false;
+			} else {
+				// Telecom picks its own route when the call's audio starts, after the speaker was asked for
+				systemCall.setAudioRoute(CallAudioState.ROUTE_SPEAKER);
+			}
+		}
+		if (systemAudioConfigured && state.isMuted() != systemMicMuted) {
+			systemMicMuted = state.isMuted();
+			setMicMute(systemMicMuted, false, true);
+		}
+		for (StateListener l : stateListeners) {
+			l.onAudioSettingsChanged();
+		}
+	}
+
+	void acceptIncomingCallFromSystem() {
+		if (currentState == STATE_WAITING_INCOMING) {
+			acceptIncomingCallFromNotification();
+		}
+	}
+
+	/** The phone state also reports the app's own Telecom call; only a call of another app ends this one. */
+	private boolean isOwnSystemCallState() {
+		if (systemCall == null) {
+			return false;
+		}
+		try {
+			return !((TelecomManager) getSystemService(TELECOM_SERVICE)).isInManagedCall();
+		} catch (Throwable e) {
+			FileLog.e(e);
+			return true;
+		}
 	}
 
 	public void onAudioFocusChange(int focusChange) {
@@ -5328,6 +5374,12 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			FileLog.d("updateBluetoothHeadsetState: " + connected);
 		}
 		isBtHeadsetConnected = connected;
+		if (usesSystemCall()) {
+			for (StateListener l : stateListeners) {
+				l.onAudioSettingsChanged();
+			}
+			return;
+		}
 		final AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
 		final VoipAudioManager vam = VoipAudioManager.get();
 		if (connected && !isRinging() && currentState != 0) {
@@ -5739,20 +5791,10 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			Utilities.globalQueue.postRunnable(() -> soundPool.play(spFailedID, 1, 1, 0, 0, 1));
 			AndroidUtilities.runOnUIThread(afterSoundRunnable, 1000);
 		}
-		if (USE_CONNECTION_SERVICE && systemCallConnection != null) {
-			systemCallConnection.setDisconnected(new DisconnectCause(DisconnectCause.ERROR));
-			systemCallConnection.destroy();
-			systemCallConnection = null;
+		if (systemCall != null) {
+			systemCall.end(new DisconnectCause(DisconnectCause.ERROR));
 		}
 		stopSelf();
-	}
-
-	void callFailedFromConnectionService() {
-		if (isOutgoing) {
-			callFailed(Instance.ERROR_CONNECTION_SERVICE);
-		} else {
-			hangUp();
-		}
 	}
 
 	public void onConnectionStateChanged(int newState, boolean inTransition) {
@@ -5783,6 +5825,9 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 				});
 				if (groupCall == null && !wasEstablished) {
 					wasEstablished = true;
+					if (!isCallEnded && user != null) {
+						showNotification(getTitle(), getRoundAvatarBitmap(this, currentAccount, user), true);
+					}
 					if (!isProximityNear && !privateCall.video) {
 						try {
 							LaunchActivity.getLastFragment().getFragmentView().performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
@@ -5835,7 +5880,17 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 	}
 
 	public boolean isBluetoothOn() {
+		if (getSystemAudioState() != null) {
+			return getCurrentAudioRoute() == AUDIO_ROUTE_BLUETOOTH;
+		}
 		return VoipAudioManager.get().isBluetoothOn();
+	}
+
+	public boolean isSpeakerRouteOn() {
+		if (getSystemAudioState() != null) {
+			return getCurrentAudioRoute() == AUDIO_ROUTE_SPEAKER;
+		}
+		return VoipAudioManager.get().isSpeakerphoneOn();
 	}
 
 	public boolean isBluetoothWillOn() {
@@ -5881,40 +5936,37 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 			AndroidUtilities.cancelRunOnUIThread(timeoutRunnable);
 			timeoutRunnable = null;
 		}
-		endConnectionServiceCall(needPlayEndSound ? delay : 0);
+		endSystemCall(needPlayEndSound ? delay : 0);
 		stopSelf();
 	}
 
-	private void endConnectionServiceCall(long delay) {
-		if (USE_CONNECTION_SERVICE) {
-			Runnable r = () -> {
-				if (systemCallConnection != null) {
-					switch (callDiscardReason) {
-						case DISCARD_REASON_HANGUP:
-							systemCallConnection.setDisconnected(new DisconnectCause(isOutgoing ? DisconnectCause.LOCAL : DisconnectCause.REJECTED));
-							break;
-						case DISCARD_REASON_DISCONNECT:
-							systemCallConnection.setDisconnected(new DisconnectCause(DisconnectCause.ERROR));
-							break;
-						case DISCARD_REASON_LINE_BUSY:
-							systemCallConnection.setDisconnected(new DisconnectCause(DisconnectCause.BUSY));
-							break;
-						case DISCARD_REASON_MISSED:
-							systemCallConnection.setDisconnected(new DisconnectCause(isOutgoing ? DisconnectCause.CANCELED : DisconnectCause.MISSED));
-							break;
-						default:
-							systemCallConnection.setDisconnected(new DisconnectCause(DisconnectCause.REMOTE));
-							break;
-					}
-					systemCallConnection.destroy();
-					systemCallConnection = null;
-				}
-			};
-			if (delay > 0) {
-				AndroidUtilities.runOnUIThread(r, delay);
-			} else {
-				r.run();
-			}
+	private void endSystemCall(long delay) {
+		final SystemCall call = systemCall;
+		if (call == null) {
+			return;
+		}
+		final int cause;
+		switch (callDiscardReason) {
+			case DISCARD_REASON_HANGUP:
+				cause = isOutgoing || systemAudioConfigured ? DisconnectCause.LOCAL : DisconnectCause.REJECTED;
+				break;
+			case DISCARD_REASON_DISCONNECT:
+				cause = DisconnectCause.ERROR;
+				break;
+			case DISCARD_REASON_LINE_BUSY:
+				cause = DisconnectCause.BUSY;
+				break;
+			case DISCARD_REASON_MISSED:
+				cause = isOutgoing ? DisconnectCause.CANCELED : DisconnectCause.MISSED;
+				break;
+			default:
+				cause = DisconnectCause.REMOTE;
+				break;
+		}
+		if (delay > 0) {
+			AndroidUtilities.runOnUIThread(() -> call.end(new DisconnectCause(cause)), delay);
+		} else {
+			call.end(new DisconnectCause(cause));
 		}
 	}
 
@@ -6005,38 +6057,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 		return remoteVideoState;
 	}
 
-	@TargetApi(Build.VERSION_CODES.O)
-	private PhoneAccountHandle addAccountToTelecomManager() {
-		TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
-		TLRPC.User self = UserConfig.getInstance(currentAccount).getCurrentUser();
-		PhoneAccountHandle handle = new PhoneAccountHandle(new ComponentName(this, TelegramConnectionService.class), "" + self.id);
-		PhoneAccount account = new PhoneAccount.Builder(handle, ContactsController.formatName(self.first_name, self.last_name))
-				.setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
-				.setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
-				.setHighlightColor(0xff2ca5e0)
-				.addSupportedUriScheme("sip")
-				.build();
-		tm.registerPhoneAccount(account);
-		return handle;
-	}
-
-	private static boolean isDeviceCompatibleWithConnectionServiceAPI() {
-		if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-			return false;
-		}
-		// some non-Google devices don't implement the ConnectionService API correctly so, sadly,
-		// we'll have to whitelist only a handful of known-compatible devices for now
-		return false;/*"angler".equals(Build.PRODUCT)            // Nexus 6P
-				|| "bullhead".equals(Build.PRODUCT)        // Nexus 5X
-				|| "sailfish".equals(Build.PRODUCT)        // Pixel
-				|| "marlin".equals(Build.PRODUCT)        // Pixel XL
-				|| "walleye".equals(Build.PRODUCT)        // Pixel 2
-				|| "taimen".equals(Build.PRODUCT)        // Pixel 2 XL
-				|| "blueline".equals(Build.PRODUCT)        // Pixel 3
-				|| "crosshatch".equals(Build.PRODUCT)    // Pixel 3 XL
-				|| MessagesController.getGlobalMainSettings().getBoolean("dbg_force_connection_service", false);*/
-	}
-
 	public interface StateListener {
 		default void onStateChanged(int state) {
 
@@ -6068,77 +6088,6 @@ public class VoIPService extends Service implements SensorEventListener, AudioMa
 
 		default void onScreenOnChange(boolean screenOn) {
 
-		}
-	}
-
-	public class CallConnection extends Connection {
-		public CallConnection() {
-			setConnectionProperties(PROPERTY_SELF_MANAGED);
-			setAudioModeIsVoip(true);
-		}
-
-		@Override
-		public void onCallAudioStateChanged(CallAudioState state) {
-			if (BuildVars.LOGS_ENABLED) {
-				FileLog.d("ConnectionService call audio state changed: " + state);
-			}
-			for (StateListener l : stateListeners) {
-				l.onAudioSettingsChanged();
-			}
-		}
-
-		@Override
-		public void onDisconnect() {
-			if (BuildVars.LOGS_ENABLED) {
-				FileLog.d("ConnectionService onDisconnect");
-			}
-			setDisconnected(new DisconnectCause(DisconnectCause.LOCAL));
-			destroy();
-			systemCallConnection = null;
-			hangUp();
-		}
-
-		@Override
-		public void onAnswer() {
-			acceptIncomingCallFromNotification();
-		}
-
-		@Override
-		public void onReject() {
-			needPlayEndSound = false;
-			declineIncomingCall(DISCARD_REASON_HANGUP, null);
-		}
-
-		@Override
-		public void onShowIncomingCallUi() {
-			startRinging();
-		}
-
-		@Override
-		public void onStateChanged(int state) {
-			super.onStateChanged(state);
-			if (BuildVars.LOGS_ENABLED) {
-				FileLog.d("ConnectionService onStateChanged " + stateToString(state));
-			}
-			if (state == Connection.STATE_ACTIVE) {
-				ContactsController.getInstance(currentAccount).deleteConnectionServiceContact();
-				didDeleteConnectionServiceContact = true;
-			}
-		}
-
-		@Override
-		public void onCallEvent(String event, Bundle extras) {
-			super.onCallEvent(event, extras);
-			if (BuildVars.LOGS_ENABLED)
-				FileLog.d("ConnectionService onCallEvent " + event);
-		}
-
-		//undocumented API
-		public void onSilence() {
-			if (BuildVars.LOGS_ENABLED) {
-				FileLog.d("onSlience");
-			}
-			stopRinging();
 		}
 	}
 
